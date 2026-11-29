@@ -57,6 +57,21 @@ which has a local `.env`), run `npm ci && npm run site:deploy`.
 **Commit tags:** `[CF-Pages-Skip]` no longer matters. Every push to `main` deploys `kilcon-site`,
 including docs-only commits, which is a harmless rebuild.
 
+## Toolchain: Wrangler copies
+
+There are **two Wrangler copies on purpose** (since 2026-11-29):
+
+| Copy | Version | Used for |
+|---|---|---|
+| Top-level `wrangler` (devDependency) | 4.169.1 | `wrangler deploy` / `--dry-run` / `versions …` for all three Workers, including the Workers Builds deploy command |
+| `@cloudflare/vite-plugin/node_modules/wrangler` (via `@astrojs/cloudflare` 14.4.9 → vite-plugin 1.70.2) | 4.168.0, pinned **exactly** by the plugin | `astro build` / `astro dev` (config resolution and the miniflare 5.20261123.1-beta dev runtime) |
+
+- Leave the nested copy alone. It moves only when the adapter or Vite plugin is updated. Don't add
+  `overrides` to force one version.
+- Bump `@cloudflare/workers-types` with Wrangler. Wrangler declares it as a peer
+  (`^5.20261127.1` for 4.169.x).
+- Check the tree with `npm ls wrangler miniflare workerd`.
+
 ## Recovery: Worker version rollback (the supported procedure)
 
 Every deploy keeps the previous versions (the last 100 can be reactivated). A rollback switches
