@@ -17,6 +17,7 @@ import {
   isSafeUploadKey,
 } from "../src/imageValidation.js";
 import { JPEG, JPEG_EXIF, PNG, WEBP, AVIF, HEIC_HEADER, SVG } from "./imageFixtures.mjs";
+import { withLock } from "./galleryLockFixture.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "../../..");
@@ -27,8 +28,7 @@ const MB = 1024 * 1024;
 let proxy;
 let baseEnv;
 
-const makeEnv = (overrides = {}) => ({
-  ...baseEnv,
+const makeEnv = (overrides = {}) => withLock(baseEnv, {
   // The upload and review paths never touch Facebook/D1; keep the switch off so
   // these tests can't depend on it.
   FB_INTEGRATION_ENABLED: "false",

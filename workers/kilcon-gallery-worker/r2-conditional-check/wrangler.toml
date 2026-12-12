@@ -1,0 +1,14 @@
+# R2 conditional-write verification (README.md). NOT a production Worker:
+# run only with `wrangler dev --remote`; never `wrangler deploy` this file.
+# Binds ONLY the dedicated, empty test bucket. Never bind kilcon-gallery or
+# kilcon-private here (test/r2-conditional.test.mjs enforces this).
+name = "kilcon-r2-conditional-check"
+main = "worker.js"
+account_id = "8481dbc471ac3a4aa14cc26ea366f956"
+compatibility_date = "2025-11-13"
+workers_dev = false
+preview_urls = false
+
+[[r2_buckets]]
+binding = "CHECK_BUCKET"
+bucket_name = "kilcon-r2-conditional-test"

@@ -1,6 +1,7 @@
 import type { APIRoute } from "astro";
 import { runtimeEnv } from "../../../../utils/runtimeEnv";
 import { verifyAdminToken } from "../../../../utils/adminToken";
+import { readBoundedJson, ADMIN_JSON_MAX_BYTES } from "../../../../lib/bounded-body.js";
 
 function json(data: unknown, status = 200) {
     return new Response(JSON.stringify(data), {
@@ -33,10 +34,11 @@ export const POST: APIRoute = async ({ request, cookies }) => {
 
     let body: any;
     try {
-        body = await request.json();
+        body = await readBoundedJson(request, ADMIN_JSON_MAX_BYTES);
     } catch {
         return json({ error: "invalid_json" }, 400);
     }
+    if (body === null) return json({ error: "payload_too_large" }, 413);
 
     const slug = String(body?.slug || "").trim();
     const variants = body?.variants;

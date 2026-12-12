@@ -7,6 +7,7 @@ import {
     tooManyLoginAttempts,
 } from "../utils/adminAuth";
 import { createAdminToken } from "../utils/adminToken";
+import { readBoundedForm, LOGIN_FORM_MAX_BYTES } from "../lib/bounded-body.js";
 
 const cookies = Astro.cookies;
 // Only fixed messages are shown: the login page never echoes text from the URL.
@@ -54,7 +55,16 @@ if (Astro.request.method === "POST") {
             });
         }
     }
-    const formData = await Astro.request.formData();
+    // Unauthenticated: parse only a small, bounded body (the form has two fields).
+    let formData: FormData | null = null;
+    try { formData = await readBoundedForm(Astro.request, LOGIN_FORM_MAX_BYTES); }
+    catch { formData = new FormData(); }
+    if (!formData) {
+        return new Response("Request too large", {
+            status: 413,
+            headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
+        });
+    }
     const username = formData.get("username");
     const password = formData.get("password");
 

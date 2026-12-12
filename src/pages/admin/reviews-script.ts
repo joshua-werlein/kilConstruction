@@ -44,11 +44,20 @@ export default function initAdminReviewsPage() {
                     return;
                 }
 
-                const data = (await res.json()) as { reviews?: unknown };
+                const data = (await res.json()) as { reviews?: unknown; truncated?: boolean; readErrors?: number };
                 const reviews = Array.isArray(data.reviews) ? data.reviews : [];
                 renderReviews(reviews);
+                // The Worker reads a bounded number of stored records per request;
+                // say so instead of presenting a partial list as complete.
+                const notes: string[] = [];
+                if (data.truncated) notes.push("Only part of the stored reviews could be loaded (record limit reached).");
+                if (typeof data.readErrors === "number" && data.readErrors > 0) {
+                    notes.push(`${data.readErrors} stored review(s) could not be read.`);
+                }
                 setStatus(
-                    reviews.length ? `Loaded ${reviews.length} review(s).` : "No reviews found."
+                    (reviews.length ? `Loaded ${reviews.length} review(s).` : "No reviews found.") +
+                        (notes.length ? " " + notes.join(" ") : ""),
+                    notes.length > 0
                 );
             } catch (e) {
                 console.error("admin reviews load error", e);

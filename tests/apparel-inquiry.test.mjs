@@ -138,7 +138,9 @@ test("admin apparel save requires an admin session and no Stripe Price ID; histo
   const src = await read("src/pages/api/admin/apparel/variants.save.ts");
   const authAt = src.indexOf("verifyAdminToken(auth, ADMIN_SECRET, SESSION_VERSION)");
   assert.ok(authAt > 0, "verifies the admin session");
-  assert.ok(authAt < src.indexOf("request.json()"), "before reading the body");
+  const readAt = src.indexOf("readBoundedJson(request, ADMIN_JSON_MAX_BYTES)");
+  assert.ok(readAt > 0, "reads a bounded body");
+  assert.ok(authAt < readAt, "before reading the body");
   assert.ok(authAt < src.indexOf("db.prepare"), "before touching the database");
   assert.match(src, /return json\(\{ error: "unauthorized" \}, 401\)/);
   assert.doesNotMatch(src, /active_requires_stripe_price_id|active_requires_price/);

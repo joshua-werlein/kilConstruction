@@ -1,4 +1,5 @@
 ---
+import { fetchGalleryListPages } from "../../lib/gallery-pages.js";
 import { runtimeEnv } from "../../utils/runtimeEnv";
 import MainLayout from "../../layout/MainLayout.astro";
 import ProjectCard from "../../components/ProjectCard.astro";
@@ -66,13 +67,14 @@ async function workerFetchJsonWithRetry(binding: any, url: string, tries = 2): P
 }
 
 try {
-   const res = await workerFetchJsonWithRetry(GALLERY_WORKER, "https://kilcon.work/api/gallery-api?list=apparel");
+   const pages = await fetchGalleryListPages((u) => workerFetchJsonWithRetry(GALLERY_WORKER, u), "https://kilcon.work/api/gallery-api?list=apparel", (j) => j.apparel ?? j.projects);
 
-    if (!res || !res.ok) {
+    if (!pages.ok) {
         loadError = "Failed to load apparel albums.";
     } else {
-        const json = (await res.json()) as ListResponse;
-        const albums = json.apparel ?? json.projects ?? [];
+        // Paged list: follows `next` (bounded); a partial list still renders.
+        if (!pages.complete) console.warn("gallery list incomplete: apparel", pages.pages);
+        const albums = pages.items as NonNullable<ListResponse["projects"]>;
 
         cards = albums.map((proj) => {
             const previews = proj.previews ?? [];

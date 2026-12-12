@@ -110,7 +110,9 @@ test("admin login: durable rate limit before credentials are read; no text echoe
   const page = await read("src/pages/admin.astro");
   const limitAt = page.indexOf("limiter.limit({ key: `admin-login:${ip}` })");
   assert.ok(limitAt > 0, "uses the LOGIN_LIMITER binding");
-  assert.ok(limitAt < page.indexOf("Astro.request.formData()"), "limits before reading credentials");
+  const readAt = page.indexOf("readBoundedForm(Astro.request, LOGIN_FORM_MAX_BYTES)");
+  assert.ok(readAt > 0, "reads a bounded body");
+  assert.ok(limitAt < readAt, "limits before reading credentials");
   assert.match(page, /status: 429/);
   assert.doesNotMatch(page, /searchParams\.get\("error"\)/, "login errors are fixed messages only");
 });

@@ -33,7 +33,7 @@ test("only exact category names are valid; blank, placeholder and variants are n
 });
 
 test("categories match the Gallery Worker's ALLOWED_ROOTS", async () => {
-  const worker = await read("../workers/kilcon-gallery-worker/src/index.js");
+  const worker = await read("../workers/kilcon-gallery-worker/src/gallery-keys.js");
   const block = /const ALLOWED_ROOTS = \[([\s\S]*?)\];/.exec(worker);
   assert.ok(block, "ALLOWED_ROOTS found");
   const roots = [...block[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);

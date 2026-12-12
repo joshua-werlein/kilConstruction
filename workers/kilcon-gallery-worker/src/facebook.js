@@ -1527,6 +1527,9 @@ async function publicProjectDescription(db, project) {
   return stripControlTags(post?.message?.trim() || "") || "";
 }
 
+// Public gallery page ceiling (matches the R2 gallery list page).
+const MAX_PUBLIC_PROJECT_PHOTOS = 1000;
+
 async function publicProjectPhotos(db, projectId, urls) {
   const { results = [] } = await db.prepare(
     `SELECT ph.fb_photo_id, ph.public_key, ph.fb_created_time, ph.caption,
@@ -1534,8 +1537,9 @@ async function publicProjectPhotos(db, projectId, urls) {
        FROM facebook_photos ph JOIN facebook_projects p ON p.id = ph.project_id
        LEFT JOIN facebook_posts fp ON fp.fb_post_id = ph.fb_post_id
       WHERE p.id = ? AND ${VISIBLE_PHOTO_SQL}
-      ORDER BY ph.fb_created_time`
-  ).bind(projectId).all();
+      ORDER BY ph.fb_created_time, ph.fb_photo_id
+      LIMIT ?`
+  ).bind(projectId, MAX_PUBLIC_PROJECT_PHOTOS).all();
   return results.map(row => toItem(row, urls));
 }
 
@@ -2015,10 +2019,14 @@ function projectOut(r) {
   };
 }
 
+// Explicit projection for admin project reads (no SELECT p.*).
+const PROJECT_COLUMNS =
+  "p.id, p.slug, p.name, p.kind, p.category, p.fb_album_id, p.linked_prefix, p.hidden, p.name_locked, p.description_override, p.updated_at";
+
 async function loadProject(db, id) {
   return await db
     .prepare(
-      `SELECT p.*,
+      `SELECT ${PROJECT_COLUMNS},
               (SELECT COUNT(*) FROM facebook_photos ph WHERE ph.project_id = p.id) AS photo_count,
               (SELECT COUNT(*) FROM facebook_photos ph WHERE ph.project_id = p.id
                  AND ph.status = 'imported' AND ph.hidden = 0 AND ph.public_key IS NOT NULL) AS visible_count
@@ -2104,11 +2112,11 @@ async function adminOverview(env) {
       .all(),
     db
       .prepare(
-        `SELECT p.*,
+        `SELECT ${PROJECT_COLUMNS},
                 (SELECT COUNT(*) FROM facebook_photos ph WHERE ph.project_id = p.id) AS photo_count,
                 (SELECT COUNT(*) FROM facebook_photos ph WHERE ph.project_id = p.id
                    AND ph.status = 'imported' AND ph.hidden = 0 AND ph.public_key IS NOT NULL) AS visible_count
-           FROM facebook_projects p ORDER BY p.kind = 'recent' DESC, p.updated_at DESC`
+           FROM facebook_projects p ORDER BY p.kind = 'recent' DESC, p.updated_at DESC, p.id LIMIT 1000`
       )
       .all(),
     db.prepare(`SELECT key, value FROM facebook_sync_state`).all(),
@@ -2156,21 +2164,34 @@ async function adminOverview(env) {
   });
 }
 
+// Explicit projection for the admin photo lists (no SELECT *). The highlight
+// columns come from migration 018; without it the list falls back to the
+// older columns (highlight flags read as false), like the other 018 paths.
+const ADMIN_PHOTO_BASE_COLUMNS =
+  "fb_photo_id, fb_post_id, project_id, hidden, project_locked, status, caption, fb_created_time, permalink, removed_on_facebook_at, master_key, hidden_reason, purge_after, last_error, public_key";
+const ADMIN_PHOTO_COLUMNS = `${ADMIN_PHOTO_BASE_COLUMNS}, highlight, highlight_locked`;
+
 async function adminPhotos(env, request, urls) {
   const params = new URL(request.url).searchParams;
-  let stmt;
+  let query;
   if (params.get("hidden") === "1") {
-    stmt = env.DB.prepare(
-      `SELECT * FROM facebook_photos WHERE hidden = 1 ORDER BY fb_created_time DESC LIMIT 500`
+    query = (cols) => env.DB.prepare(
+      `SELECT ${cols} FROM facebook_photos WHERE hidden = 1 ORDER BY fb_created_time DESC, fb_photo_id LIMIT 500`
     );
   } else {
     const projectId = Number(params.get("projectId"));
     if (!Number.isInteger(projectId) || projectId < 1) return jsonResult({ error: "projectId required" }, 400);
-    stmt = env.DB
-      .prepare(`SELECT * FROM facebook_photos WHERE project_id = ? ORDER BY fb_created_time DESC LIMIT 500`)
+    query = (cols) => env.DB
+      .prepare(`SELECT ${cols} FROM facebook_photos WHERE project_id = ? ORDER BY fb_created_time DESC, fb_photo_id LIMIT 500`)
       .bind(projectId);
   }
-  const { results = [] } = await stmt.all();
+  let results;
+  try {
+    ({ results = [] } = await query(ADMIN_PHOTO_COLUMNS).all());
+  } catch (e) {
+    if (!/no such column/i.test(String(e?.message || e))) throw e;
+    ({ results = [] } = await query(ADMIN_PHOTO_BASE_COLUMNS).all());
+  }
   return jsonResult({
     photos: results.map((r) => ({
       photoId: r.fb_photo_id,
@@ -2931,7 +2952,7 @@ export async function runFacebookDiscovery(env, input = {}, { mode = 'history', 
       if (!changed.meta.changes) throw new Error('Discovery lease lost');
     };
     try {
-      const job = await env.DB.prepare('SELECT * FROM facebook_discovery_jobs WHERE mode=? AND lease_token=?').bind(mode, token).first();
+      const job = await env.DB.prepare('SELECT mode,state,status,attempts,last_error,updated_at FROM facebook_discovery_jobs WHERE mode=? AND lease_token=?').bind(mode, token).first();
       await env.DB.prepare(`UPDATE facebook_photos SET status='failed',last_error='stale import' WHERE status='importing' AND updated_at < strftime('%Y-%m-%dT%H:%M:%fZ','now','-15 minutes')`).run();
       let state = validateDiscovery(JSON.parse(job.state), pageId);
       if (input.restart === true || job.status === 'complete') {

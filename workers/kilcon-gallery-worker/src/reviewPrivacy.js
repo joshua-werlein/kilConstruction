@@ -77,6 +77,10 @@ async function sha256Hex(buf) {
   return [...d].map((x) => x.toString(16).padStart(2, "0")).join("");
 }
 
+// Hides, withdrawals and status changes are written only to PRIVATE_BUCKET, so
+// it is the authority for every visibility decision. Without the binding, reads
+// fail (and the route answers an error) rather than trusting an older public
+// copy that may still say "approved".
 function requirePrivate(env) {
   if (!env.PRIVATE_BUCKET) throw new Error("PRIVATE_BUCKET binding is not configured");
   return env.PRIVATE_BUCKET;
@@ -87,8 +91,10 @@ function requirePrivate(env) {
 export async function getReview(env, id) {
   if (!REVIEW_ID_RE.test(String(id || ""))) return null;
   const key = dataKey(id);
-  let obj = env.PRIVATE_BUCKET ? await env.PRIVATE_BUCKET.get(key) : null;
-  if (!obj) obj = await env.GALLERY_BUCKET.get(key);
+  const priv = requirePrivate(env);
+  let obj = await priv.get(key);
+  // Legacy record not yet migrated: only when no private copy exists at all.
+  if (!obj && env.GALLERY_BUCKET) obj = await env.GALLERY_BUCKET.get(key);
   if (!obj) return null;
   try {
     const rec = JSON.parse(await obj.text());
@@ -106,11 +112,28 @@ export async function putReview(env, rec) {
   });
 }
 
-async function readRecords(bucket, into) {
+// Ceiling on review records read per request (one R2 get each), across both
+// buckets. Far above the site's real volume; it bounds the work a public
+// /api/reviews request can trigger if pending submissions pile up, and keeps
+// one request (records + list calls) under the per-invocation budget for
+// calls to Cloudflare services (1,000 on Workers Free).
+export const MAX_REVIEW_RECORDS = 900;
+
+// Reads review records under REVIEWS_DATA_PREFIX into `into`. Every id whose
+// key was listed goes into `seen`, even when its object can't be read or
+// parsed, so a legacy copy can never stand in for an unreadable private one.
+async function readRecords(bucket, into, budget, seen = null) {
   let cursor = undefined;
   do {
-    const res = await bucket.list({ prefix: REVIEWS_DATA_PREFIX, cursor });
+    if (budget.remaining <= 0) {
+      budget.truncated = true;
+      return false;
+    }
+    const res = await bucket.list({ prefix: REVIEWS_DATA_PREFIX, cursor, limit: Math.min(1000, budget.remaining) });
     for (const o of res.objects || []) {
+      budget.remaining--;
+      const keyId = o.key.slice(REVIEWS_DATA_PREFIX.length).replace(/\.json$/, "");
+      if (seen && REVIEW_ID_RE.test(keyId)) seen.add(keyId);
       try {
         const stored = await bucket.get(o.key);
         if (!stored) continue;
@@ -119,38 +142,62 @@ async function readRecords(bucket, into) {
           into.set(rec.id, rec);
         }
       } catch (e) {
-        console.warn("[reviews] failed to parse record", o.key, e?.message || e);
+        budget.readErrors = (budget.readErrors || 0) + 1;
+        console.warn("[reviews] failed to read record", o.key, e?.message || e);
       }
     }
     cursor = res.truncated ? res.cursor : undefined;
   } while (cursor);
+  return true;
 }
 
-// Legacy (public) records first, then private ones override by id.
-export async function listReviews(env) {
+// Private records are authoritative: status changes, hides and withdrawals are
+// written there, and an older public (legacy) copy may still say "approved".
+// So legacy records are used only when (1) the private prefix was enumerated
+// completely in this request and (2) no private key exists for that id. A
+// capped or failed private enumeration therefore drops legacy records instead
+// of letting a stale copy show through.
+export async function listReviewsBounded(env, maxRecords = MAX_REVIEW_RECORDS) {
+  const budget = { remaining: maxRecords, truncated: false, readErrors: 0 };
+  const priv = new Map();
+  const privateIds = new Set();
+  const privateComplete = await readRecords(requirePrivate(env), priv, budget, privateIds);
+
   const byId = new Map();
-  await readRecords(env.GALLERY_BUCKET, byId);
-  if (env.PRIVATE_BUCKET) await readRecords(env.PRIVATE_BUCKET, byId);
-  return [...byId.values()];
+  if (privateComplete && env.GALLERY_BUCKET) {
+    const legacy = new Map();
+    await readRecords(env.GALLERY_BUCKET, legacy, budget);
+    for (const [id, rec] of legacy) if (!privateIds.has(id)) byId.set(id, rec);
+  }
+  for (const [id, rec] of priv) byId.set(id, rec);
+  if (budget.truncated) console.warn("[reviews] record ceiling reached", maxRecords);
+  return { reviews: [...byId.values()], truncated: budget.truncated, readErrors: budget.readErrors };
+}
+
+export async function listReviews(env) {
+  return (await listReviewsBounded(env)).reviews;
 }
 
 async function deletePrefix(bucket, prefix) {
-  const keys = [];
+  // R2 bulk delete accepts at most 1,000 keys, so delete page by page.
+  let deleted = 0;
   let cursor = undefined;
   do {
-    const res = await bucket.list({ prefix, cursor });
-    for (const o of res.objects || []) keys.push(o.key);
+    const res = await bucket.list({ prefix, cursor, limit: 1000 });
+    const keys = (res.objects || []).map((o) => o.key);
+    if (keys.length) await bucket.delete(keys);
+    deleted += keys.length;
     cursor = res.truncated ? res.cursor : undefined;
   } while (cursor);
-  if (keys.length) await bucket.delete(keys);
-  return keys.length;
+  return deleted;
 }
 
 // Admin-requested delete of one review (existing behavior), in both buckets.
 export async function deleteReview(env, id) {
   if (!REVIEW_ID_RE.test(String(id || ""))) throw new Error("Invalid review id");
   let photos = 0;
-  for (const bucket of [env.GALLERY_BUCKET, env.PRIVATE_BUCKET].filter(Boolean)) {
+  // Never report a delete as done when the authoritative copy was not reached.
+  for (const bucket of [requirePrivate(env), env.GALLERY_BUCKET].filter(Boolean)) {
     await bucket.delete(dataKey(id));
     photos += await deletePrefix(bucket, `${REVIEWS_PHOTO_PREFIX}${id}/`);
   }
@@ -186,7 +233,7 @@ export async function photoResponse(env, key, { revalidate = false, ifNoneMatch 
   // Private copy first; the public bucket is only a legacy read-only fallback.
   let bucket = null;
   let head = null;
-  for (const b of [env.PRIVATE_BUCKET, env.GALLERY_BUCKET]) {
+  for (const b of [requirePrivate(env), env.GALLERY_BUCKET]) {
     head = b ? await b.head(key) : null;
     if (head) {
       bucket = b;

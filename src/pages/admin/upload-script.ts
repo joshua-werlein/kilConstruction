@@ -1,3 +1,4 @@
+import { fetchGalleryListPages } from "../../lib/gallery-pages.js";
 import { planUploadBatches } from "../../lib/upload-batching.js";
 import { isValidUploadCategory } from "../../lib/upload-category.js";
 
@@ -103,14 +104,17 @@ export default function initUploadPage() {
 
         async function loadAllFolders(): Promise<void> {
             try {
-                const res = await fetch(`${API_BASE}?all=1`, {
-                    credentials: "include",
-                });
-
-                const data: unknown = await res.json().catch(() => ({} as unknown));
-                const projects = Array.isArray((data as any).projects)
-                    ? (data as any).projects
-                    : [];
+                // Paged (?after=<next>), bounded.
+                const pages = await fetchGalleryListPages(
+                    (u) => fetch(u, { credentials: "include" }),
+                    new URL(`${API_BASE}?all=1`, location.href).toString(),
+                    (j) => j.projects,
+                );
+                const projects = pages.items as any[];
+                if (!pages.ok) flashStatus("Failed to load folder list.", "error", 3000);
+                else if (!pages.complete) {
+                    flashStatus("Only part of the folder list loaded; an existing folder may be missing from the menu.", "error", 6000);
+                }
 
                 subfoldersByCategory.clear();
 
@@ -258,6 +262,11 @@ export default function initUploadPage() {
                 "mime-mismatch": "file type doesn't match its contents",
                 "invalid-path": "invalid file or folder name",
                 "too-many-files": "too many files in one request",
+                "store-failed": "could not be saved; try uploading it again",
+                "exists": "a photo with this name is already in the folder (nothing was overwritten); rename the file to add it",
+                "retired": "this name belonged to a deleted or renamed photo and can't be reused yet; rename the file",
+                "folder-full": "the folder is full; ask for gallery maintenance",
+                "changed": "the file changed on the server while uploading (nothing was overwritten); try again",
             };
             const escapeHtml = (s: string) =>
                 s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));

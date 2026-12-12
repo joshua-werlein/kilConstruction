@@ -13,6 +13,7 @@ import {
   planUploadBatches, MAX_FILE_BYTES, BATCH_TARGET_BYTES, BATCH_MAX_FILES,
 } from "../src/lib/upload-batching.js";
 import worker from "../workers/kilcon-gallery-worker/src/index.js";
+import { lockNamespace } from "../workers/kilcon-gallery-worker/test/galleryLockFixture.mjs";
 import { JPEG, JPEG_EXIF, PNG, WEBP, AVIF, HEIC_HEADER } from "../workers/kilcon-gallery-worker/test/imageFixtures.mjs";
 
 const MB = 1024 * 1024;
@@ -102,6 +103,8 @@ before(async () => {
     READ_LIMITER: { limit: async () => ({ success: true }) },
     WRITE_LIMITER: { limit: async () => ({ success: true }) },
   };
+  // Uploads go through the Gallery mutation lock (real class, in process).
+  env.GALLERY_LOCK = lockNamespace(env.GALLERY_BUCKET);
 });
 after(async () => { await proxy?.dispose(); });
 beforeEach(async () => {
@@ -141,16 +144,22 @@ async function uploadPlan(plan) {
 }
 
 test("E2E: a single 21 MB and a single 25 MB JPEG upload successfully", async () => {
-  for (const size of [21 * MB, MAX_FILE_BYTES]) {
-    const plan = planUploadBatches([sized(JPEG_EXIF, size, "IMG_2001.JPG")], pathFor);
+  for (const [size, name] of [[21 * MB, "IMG_2001.JPG"], [MAX_FILE_BYTES, "IMG_2002.JPG"]]) {
+    const plan = planUploadBatches([sized(JPEG_EXIF, size, name)], pathFor);
     const r = await uploadPlan(plan);
     assert.deepEqual(r.statuses, [200], `${size}`);
     assert.equal(r.urls.length, 1);
     assert.ok(r.requestBytes[0] < REQUEST_LIMIT, "request well under the Worker limit");
-    const head = await env.GALLERY_BUCKET.head("Projects/Batch Test/IMG_2001.JPG");
+    const head = await env.GALLERY_BUCKET.head(`Projects/Batch Test/${name}`);
     assert.equal(head.size, size);
     assert.equal(head.httpMetadata.contentType, "image/jpeg");
   }
+  // Admin names are write-once: uploading the same name again is refused and
+  // the stored photo is kept (gallery-mutations.js, 2026-12-08 review).
+  const again = await uploadPlan(planUploadBatches([sized(JPEG_EXIF, 1 * MB, "IMG_2001.JPG")], pathFor));
+  assert.deepEqual(again.statuses, [409]);
+  assert.deepEqual(again.rejected.map((r) => r.reason), ["exists"]);
+  assert.equal((await env.GALLERY_BUCKET.head("Projects/Batch Test/IMG_2001.JPG")).size, 21 * MB);
 });
 
 test("E2E: files around 20 MB and 25 MB, mixed with small phone formats", async () => {

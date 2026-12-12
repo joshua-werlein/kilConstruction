@@ -318,3 +318,49 @@ test("config: the Durable Object limiter is bound and migrated; no test-only win
   assert.equal(windowMs({ RATE_LIMIT_WINDOW_MS: "999999" }), 60_000, "can never lengthen or disable the window");
   assert.equal(windowMs({ RATE_LIMIT_WINDOW_MS: "0" }), 60_000);
 });
+
+// ---------- body ceiling without Content-Length (chunked) ----------
+
+function chunkedPost(bytes, contentType) {
+  const stream = new ReadableStream({
+    start(c) {
+      for (let i = 0; i < bytes.length; i += 4096) c.enqueue(bytes.subarray(i, i + 4096));
+      c.close();
+    },
+  });
+  return new Request(ENDPOINT, {
+    method: "POST",
+    headers: { Host: "kilcon.work", "CF-Connecting-IP": "203.0.113.9", Accept: "application/json", Origin: "https://kilcon.work", "content-type": contentType },
+    body: stream,
+    duplex: "half",
+  });
+}
+
+test("json: a chunked body is cut off at the byte ceiling, before the limiter, Turnstile or Resend", async () => {
+  let limiterHits = 0;
+  let pulled = 0;
+  const e = env({ CONTACT_LIMITER: limiterNs(async () => { limiterHits++; return { ok: true, remaining: 2 }; }) });
+  // Endless body: an unbounded reader would never finish.
+  const chunk = new TextEncoder().encode("message=" + "x".repeat(4088));
+  const stream = new ReadableStream({ pull(c) { pulled += chunk.byteLength; c.enqueue(chunk); } });
+  const req = new Request(ENDPOINT, {
+    method: "POST",
+    headers: { Host: "kilcon.work", "CF-Connecting-IP": "203.0.113.9", Accept: "application/json", Origin: "https://kilcon.work", "content-type": "application/x-www-form-urlencoded" },
+    body: stream,
+    duplex: "half",
+  });
+  assert.equal(req.headers.get("content-length"), null, "no declared length");
+  const res = await worker.fetch(req, e);
+  assert.equal(res.status, 400);
+  assert.equal((await body(res)).error, "input");
+  assert.ok(pulled <= 32 * 1024 + 3 * chunk.byteLength, `read ${pulled} bytes`);
+  assert.equal(limiterHits, 0);
+  assert.equal(calls.length, 0, "no Turnstile or Resend call");
+});
+
+test("json: a small chunked body is still accepted", async () => {
+  const req = chunkedPost(new TextEncoder().encode(new URLSearchParams(FIELDS).toString()), "application/x-www-form-urlencoded");
+  const res = await worker.fetch(req, env());
+  assert.equal(res.status, 200);
+  assert.deepEqual(await body(res), { ok: true });
+});

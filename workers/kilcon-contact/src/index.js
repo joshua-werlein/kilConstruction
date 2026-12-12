@@ -188,6 +188,34 @@ async function handleContact(request, env) {
   return (OUTCOMES[outcome] ?? OUTCOMES.error)[1]();
 }
 
+/**
+ * Parses the form body with a real byte ceiling. A declared Content-Length is
+ * enforced by the runtime (and checked against MAX.body by the caller); a body
+ * without one (chunked) is counted as it arrives and refused past maxBytes, so
+ * it is never buffered or parsed unbounded. Returns null when too large.
+ */
+async function readBoundedForm(request, maxBytes) {
+  if (request.headers.get("content-length") !== null) return request.formData();
+  if (!request.body) return null;
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) { bytes.set(c, offset); offset += c.byteLength; }
+  return new Response(bytes, { headers: { "content-type": request.headers.get("content-type") || "" } }).formData();
+}
+
 /** Runs the checks and delivery. Returns an outcome key of OUTCOMES. */
 async function processContact(request, env, ctx = {}) {
   const ct = request.headers.get("content-type") || "";
@@ -206,7 +234,8 @@ async function processContact(request, env, ctx = {}) {
   }
 
   try {
-    const form = await request.formData();
+    const form = await readBoundedForm(request, MAX.body);
+    if (!form) return "input";
 
     const name    = (form.get("name")    || "").toString().trim();
     const email   = (form.get("email")   || "").toString().trim();

@@ -1,5 +1,6 @@
 // noinspection SpellCheckingInspection
 import type { APIRoute } from "astro";
+import { fetchGalleryListPages } from "../lib/gallery-pages.js";
 
 export const prerender = true; // generate at build time
 
@@ -21,29 +22,20 @@ async function fetchSlugs(origin: URL, list: string): Promise<string[]> {
         const api = new URL("/api/gallery-api", origin);
         api.searchParams.set("list", list);
 
-        const res = await fetch(api.toString(), { cache: "no-store" });
-        if (!res.ok) {
-            console.warn(`sitemap: gallery API list="${list}" returned ${res.status}`);
+        // Paged list (follows `next`, bounded). Expect arrays of items with
+        // { slug }, but be resilient to key naming.
+        const pages = await fetchGalleryListPages(
+            (u) => fetch(u, { cache: "no-store" }),
+            api.toString(),
+            (json) => json.projects ?? json.albums ?? json.items ?? json[list],
+        );
+        if (!pages.ok) {
+            console.warn(`sitemap: gallery API list="${list}" failed or returned non-JSON`);
             return [];
         }
-        if (!res.headers.get("content-type")?.includes("application/json")) {
-            console.warn(`sitemap: gallery API list="${list}" returned non-JSON`);
-            return [];
-        }
+        if (!pages.complete) console.warn(`sitemap: gallery API list="${list}" is incomplete (${pages.pages} pages)`);
 
-        const json = (await res.json()) as Record<string, unknown>;
-
-        // Expect arrays of items with { slug }, but be resilient to key naming.
-        const arr =
-            (json.projects as unknown[]) ??
-            (json.albums as unknown[]) ??
-            (json.items as unknown[]) ??
-            (json[list] as unknown[]) ??
-            [];
-
-        if (!Array.isArray(arr)) return [];
-
-        return arr
+        return (pages.items as unknown[])
             .map((x) => (x && typeof x === "object" ? (x as any).slug : undefined))
             .filter((s): s is string => typeof s === "string" && s.length > 0);
     } catch (err) {

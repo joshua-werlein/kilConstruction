@@ -1,4 +1,5 @@
 ---
+import { fetchGalleryListPages } from "../../lib/gallery-pages.js";
 import { runtimeEnv } from "../../utils/runtimeEnv";
 import MainLayout from "../../layout/MainLayout.astro";
 import "../../styles/global.css";
@@ -98,14 +99,9 @@ try {
         const apiList = new URL(API);
         apiList.searchParams.set("list", "apparel");
 
-        const r2 = await workerFetchJsonWithRetry(GALLERY_WORKER, apiList.toString());
-        if (r2 && r2.ok && r2.headers.get("content-type")?.includes("application/json")) {
-            const j2 = (await r2.json()) as {
-                apparel?: { slug: string; name?: string; description?: string }[];
-                projects?: { slug: string; name?: string; description?: string }[];
-            };
-
-            const list = j2.apparel ?? j2.projects ?? [];
+        const pages = await fetchGalleryListPages((u) => workerFetchJsonWithRetry(GALLERY_WORKER, u), apiList.toString(), (j) => j.apparel ?? j.projects);
+        if (pages.ok) {
+            const list = pages.items as { slug: string; name?: string; description?: string }[];
             const m = list.find((p) => p.slug === slug);
             if (m?.name) albumName = m.name;
             if (m?.description) albumDesc = m.description;

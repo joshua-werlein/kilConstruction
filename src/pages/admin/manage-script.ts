@@ -1,3 +1,5 @@
+import { fetchGalleryListPages } from "../../lib/gallery-pages.js";
+import { postBatched as postBatchedRequest, describeBatch } from "../../lib/admin-batch.js";
 export default function initManagePage() {
     document.addEventListener("DOMContentLoaded", () => {
         const listEl = document.getElementById("results") as HTMLUListElement;
@@ -34,6 +36,10 @@ export default function initManagePage() {
         const publicApiBase = (listEl.dataset.publicApi || "").replace(/\/$/, "");
         const adminApiBase = (listEl.dataset.adminApi || "").replace(/\/$/, "");
 
+        // Batched folder rename/delete (see src/lib/admin-batch.js).
+        const postBatched = (path: string, body: Record<string, unknown>) =>
+            postBatchedRequest((u, init) => fetch(u, init), `${adminApiBase}/${path}`, body);
+
         if (!publicApiBase || !adminApiBase) {
             statusEl.textContent = "Missing gallery API URL.";
             return;
@@ -68,19 +74,23 @@ export default function initManagePage() {
                 statusEl.textContent = "Loading projects…";
                 listEl.innerHTML = "";
 
-                const res = await fetch(`${publicApiBase}?all=1`, {
-                    credentials: "include",
-                });
-                if (!res.ok) {
-                    console.error(`HTTP ${res.status}`);
+                // Paged (?after=<next>), bounded; a partial list is labelled as such.
+                const pages = await fetchGalleryListPages(
+                    (u) => fetch(u, { credentials: "include" }),
+                    new URL(`${publicApiBase}?all=1`, location.href).toString(),
+                    (j) => j.projects,
+                );
+                if (!pages.ok) {
                     statusEl.textContent = "Error loading projects.";
                     return;
                 }
 
-                const data = (await res.json()) as { projects?: typeof allProjects };
-                allProjects = (data.projects || []);
+                allProjects = pages.items as typeof allProjects;
 
-                statusEl.textContent = `Loaded ${allProjects.length} folders.`;
+                statusEl.textContent = pages.complete
+                    ? `Loaded ${allProjects.length} folders.`
+                    : `Loaded the first ${allProjects.length} folders only (list limit reached or a page failed). Refresh to retry; use search to find a folder.`;
+                statusEl.classList.toggle("status--error", !pages.complete);
                 renderProjects();
             } catch (err) {
                 console.error(err);
@@ -209,17 +219,12 @@ export default function initManagePage() {
                         newName.replace(/\/+$/, "") + "/";
 
                     try {
-                        const res = await fetch(`${adminApiBase}/rename-prefix`, {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json" },
-                            credentials: "include",
-                            body: JSON.stringify({
-                                oldPrefix: displayPrefix,
-                                newPrefix,
-                            }),
+                        const result = await postBatched("rename-prefix", {
+                            oldPrefix: displayPrefix,
+                            newPrefix,
                         });
 
-                        if (res.ok) {
+                        if (result.ok && result.complete) {
                             currentFolderName = newName;
 
                             folderNameDisplay.textContent = category && newName && category !== newName
@@ -234,9 +239,19 @@ export default function initManagePage() {
 
                             expandedPrefixes.clear();
                             await loadProjects();
-                            flashStatus("Folder renamed successfully.", "success");
+                            flashStatus(
+                                result.skipped ? `Folder renamed. ${describeBatch("rename", result)}` : "Folder renamed successfully.",
+                                "success",
+                                result.skipped ? 6000 : 2200
+                            );
                         } else {
-                            flashStatus("Folder rename failed.", "error");
+                            // Some files may already be in the new folder: reload so the
+                            // list shows the real state, then say exactly what happened.
+                            if (result.moved > 0) {
+                                expandedPrefixes.clear();
+                                await loadProjects();
+                            }
+                            flashStatus(`Folder rename incomplete: ${describeBatch("rename", result)}`, "error", 0);
                         }
                     } catch (err) {
                         console.error("Folder rename error", err);
@@ -269,17 +284,26 @@ export default function initManagePage() {
             childrenEl.innerHTML = `<li class="empty">Loading files…</li>`;
 
             try {
-                const res = await fetch(
-                    `${adminApiBase}/list-images?` + new URLSearchParams({ prefix }),
-                    { method: "GET",credentials: "include" }
-                );
-
-                const data = (await res.json().catch(() => ({}))) as { objects?: any[] };
+                // Cursor-paginated (500 per page); follow a bounded number of pages.
+                const objects: any[] = [];
+                let cursor: string | undefined;
+                for (let page = 0; page < 20; page++) {
+                    const params = new URLSearchParams({ prefix });
+                    if (cursor) params.set("cursor", cursor);
+                    const res = await fetch(
+                        `${adminApiBase}/list-images?` + params,
+                        { method: "GET", credentials: "include" }
+                    );
+                    const data = (await res.json().catch(() => ({}))) as { objects?: any[]; cursor?: string };
+                    if (Array.isArray(data.objects)) objects.push(...data.objects);
+                    cursor = res.ok && typeof data.cursor === "string" ? data.cursor : undefined;
+                    if (!cursor) break;
+                }
 
                 childrenEl.innerHTML = "";
 
-                if (Array.isArray(data.objects) && data.objects.length) {
-                    renderFiles(childrenEl, data.objects);
+                if (objects.length) {
+                    renderFiles(childrenEl, objects);
                     childrenEl.dataset.loaded = "1";
                 } else {
                     childrenEl.innerHTML = `<li class="empty">No image files found.</li>`;
@@ -402,6 +426,7 @@ export default function initManagePage() {
                             credentials: "include",
                         });
 
+                        const renameData = (await res.clone().json().catch(() => ({}))) as { error?: string };
                         if (res.ok) {
                             obj.name = newName;
                             obj.key = newKey;
@@ -419,6 +444,8 @@ export default function initManagePage() {
                                 await loadFolderFiles(children, folder + "/");
                             }
                             flashStatus("Renamed successfully.", "success");
+                        } else if (res.status === 409) {
+                            flashStatus(`Rename refused: ${renameData.error || "a file with that name already exists"}. Nothing was overwritten.`, "error", 6000);
                         } else {
                             flashStatus("Rename failed.", "error");
                         }
@@ -531,21 +558,14 @@ export default function initManagePage() {
             const originalText = bulkDeleteEl.textContent || "Delete selected";
             bulkDeleteEl.textContent = "Deleting…";
 
+            const problems: string[] = [];
             try {
                 // delete projects
                 for (const prefix of projectPrefixes) {
-                    try {
-                        const res = await fetch(`${adminApiBase}/delete-project`, {
-                            method: "POST",
-                            headers: { "content-type": "application/json" },
-                            body: JSON.stringify({ prefix }),
-                            credentials: "include",
-                        });
-                        if (!res.ok) {
-                            console.error("Project delete failed for", prefix, res.status);
-                        }
-                    } catch (err) {
-                        console.error("Project delete error for", prefix, err);
+                    const result = await postBatched("delete-project", { prefix });
+                    if (!result.ok || !result.complete) {
+                        console.error("Project delete incomplete for", prefix, result);
+                        problems.push(`${prefix}: ${describeBatch("delete", result)}`);
                     }
                 }
 
@@ -560,16 +580,26 @@ export default function initManagePage() {
                         });
                         if (!res.ok) {
                             console.error("File delete failed for", key, res.status);
+                            problems.push(res.status === 409
+                                ? `${key}: changed on the server since it was listed, so it was kept`
+                                : `${key}: delete failed (HTTP ${res.status})`);
                         }
                     } catch (err) {
                         console.error("File delete error for", key, err);
+                        problems.push(`${key}: delete failed (network error)`);
                     }
                 }
 
                 // reload everything so UI matches bucket state
                 expandedPrefixes.clear();
                 await loadProjects();
-                flashStatus("Delete finished. Some failures (if any) are logged in console.", "success", 3000);
+                if (problems.length) {
+                    const shown = problems.slice(0, 5).join(" | ");
+                    const more = problems.length > 5 ? ` | and ${problems.length - 5} more (see console)` : "";
+                    flashStatus(`Delete incomplete — ${shown}${more}`, "error", 0);
+                } else {
+                    flashStatus("Delete finished.", "success", 3000);
+                }
             } finally {
                 bulkDeleteEl.disabled = false;
                 bulkDeleteEl.textContent = originalText;

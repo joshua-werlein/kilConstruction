@@ -25,6 +25,7 @@ import {
   getReview,
   putReview,
   listReviews,
+  listReviewsBounded,
   deleteReview,
   savePhoto,
   photoResponse,
@@ -34,6 +35,11 @@ import {
 import { validateImageFile, readBoundedFormData, isSafeUploadKey } from "./imageValidation.js";
 import { serveFacebookImage, facebookThumbUrl } from "./facebook-image.js";
 import { timingSafeEqualStrings } from "./timing-safe.js";
+import { IMAGE_EXT, ALLOWED_ROOTS, sanitizePrefix, sanitizeKey, isLiveObject } from "./gallery-keys.js";
+import { galleryLock, GalleryMutationLock } from "./gallery-mutations.js";
+
+// Durable Object class (wrangler.toml GALLERY_LOCK): serializes admin gallery writes.
+export { GalleryMutationLock };
 
 // Facebook sync ships disabled. Until FB_INTEGRATION_ENABLED = "true", every
 // Facebook route 404s, public galleries never query D1, and cron only runs
@@ -179,7 +185,9 @@ function json(obj, status = 200, request) {
   });
 }
 
-const IMAGE_EXT = /\.(jpe?g|png|webp|avif)$/i;
+// Opaque R2 list cursor echoed back by the admin client (bounded, no controls).
+// R2 does not document the cursor alphabet, so accept any visible ASCII.
+const R2_CURSOR_RE = /^[\x21-\x7e]{1,1024}$/;
 const MAX_REVIEW_PHOTO_BYTES = 15 * 1024 * 1024;
 // Whole review form (photo + text fields + multipart overhead).
 const MAX_REVIEW_REQUEST_BYTES = 16 * 1024 * 1024;
@@ -190,6 +198,36 @@ const MAX_REVIEW_REQUEST_BYTES = 16 * 1024 * 1024;
 const MAX_GALLERY_UPLOAD_FILE_BYTES = 25 * 1024 * 1024;
 const MAX_GALLERY_UPLOAD_REQUEST_BYTES = 50 * 1024 * 1024;
 const MAX_GALLERY_UPLOAD_FILES = 50;
+// R2 operation budgets per HTTP request. A single list() returns at most 1,000
+// keys; these caps also bound how many list/get/put/delete calls one request
+// can make as the bucket grows.
+// Public/admin category lists: project folders scanned per category root.
+const MAX_LIST_PROJECT_FOLDERS = 200;
+// Folder-listing calls per project-list request (each returns up to 1,000 entries).
+const PROJECT_LIST_CALLS = 10;
+// Objects read per folder to find its first three preview images.
+const PROJECT_PREVIEW_SCAN = 50;
+// Second, bounded preview page when the first held only tombstones/non-images.
+const PROJECT_PREVIEW_RESCAN = 1000;
+// Images returned for one gallery page (one R2 list call).
+const MAX_PROJECT_ITEMS = 1000;
+// Batches an old (non-batched) admin page's delete-project request walks: 25 x 200.
+const DELETE_PROJECT_LEGACY_ROUNDS = 25;
+// Batches an old page's rename-prefix request walks: 25 x 100.
+const RENAME_PREFIX_LEGACY_ROUNDS = 25;
+
+function mergeRenameBatches(a, b) {
+  const out = { ...b };
+  for (const k of ["moved", "missing", "skipped", "collisions", "failed"]) out[k] = (a[k] || 0) + (b[k] || 0);
+  if (a.folderFull || b.folderFull) out.folderFull = true;
+  out.collisionKeys = [...(a.collisionKeys || []), ...(b.collisionKeys || [])].slice(0, 20);
+  out.failedKeys = [...(a.failedKeys || []), ...(b.failedKeys || [])].slice(0, 20);
+  out.ok = a.ok && b.ok;
+  return out;
+}
+// Admin list-images page size (cursor-paginated).
+const LIST_IMAGES_PAGE = 500;
+// Admin delete-project and rename-prefix batch sizes: see gallery-mutations.js.
 const PUBLIC_REVIEW_PHOTO_BASE = "https://kilcon.work/api/reviews/photo";
 // Public R2 custom domain; the images.kilcon.work/Reviews/* route lands here.
 const PUBLIC_IMAGE_HOST = "images.kilcon.work";
@@ -219,15 +257,6 @@ const PUBLIC_LIST_KEYS = [
   "apparel",
 ];
 
-// roots allowed for admin operations
-const ALLOWED_ROOTS = [
-  "Highlights",
-  "Projects",
-  "New Construction",
-  "Remodels",
-  "Furniture",
-  "Apparel",
-];
 
 // --- helpers for admin security + keys ---------------------------------
 
@@ -272,49 +301,6 @@ async function requireAdmin(request, env) {
 }
 
 
-function sanitizePrefix(raw) {
-  if (!raw) return null;
-
-  const cleaned = String(raw).replace(/\\/g, "/").trim();
-  if (!cleaned) return null;
-
-  const parts = cleaned.split("/").filter(Boolean);
-  if (!parts.length) return null;
-
-  const root = parts[0];
-  if (!ALLOWED_ROOTS.includes(root)) return null;
-
-  // no traversal / odd segments
-  if (parts.some((p) => p === "." || p === "..")) return null;
-
-  return parts.join("/");
-}
-
-function sanitizeKey(raw) {
-  const key = sanitizePrefix(raw);
-  if (!key) return null;
-
-  // Reject directory-marker "objects"
-  if (key.endsWith("/")) return null;
-
-  const parts = key.split("/").filter(Boolean);
-  if (parts.length < 2) return null; // must be Root/<file> at least
-
-  const root = parts[0];
-  const file = parts[parts.length - 1] || "";
-  if (!file) return null;
-
-  // Enforce image extension for ALL gallery file operations
-  if (!IMAGE_EXT.test(file)) return null;
-
-  // Highlights must be flat: Highlights/<file> only
-  if (root === "Highlights") {
-    if (parts.length !== 2) return null;
-    return `Highlights/${file}`;
-  }
-
-  return key;
-}
 
 // --- main worker --------------------------------------------------------
 export default {
@@ -512,7 +498,7 @@ export default {
       
         // Public pages: ?list=projects / ?list=furniture / ?list=new-construction / ?list=remodels / ?list=apparel
         // Admin manage page: ?all=1 (no list) → see EVERYTHING
-        return await listProjects(env, request, { listAll, onlyPrefix, listParam });
+        return await listProjects(env, request, { listAll, onlyPrefix, listParam, after: params.get("after") });
       }
 
       // IMPORTANT: 404 with CORS
@@ -539,7 +525,26 @@ export default {
 };
  
 // ---------- LIST PROJECTS ----------
-async function listProjects(env, request, { listAll = false, onlyPrefix = null, listParam = null } = {}) {
+// Resume token ("after") for paged project lists. Three forms, all inside one
+// of the roots this list may show:
+//   "Root/"       start that root from the beginning
+//   "Root/Sub/"   continue after that folder (and everything under it)
+//   "Root/<key>"  continue after that object key (a root with many loose files)
+function parseListAfter(after, roots) {
+  if (typeof after !== "string" || after.length < 2 || after.length > 1024) return null;
+  if (/[\u0000-\u001f\u007f]/.test(after)) return null;
+  const root = roots.find((r) => after.startsWith(r));
+  return root ? { root, fresh: after === root } : null;
+}
+
+// R2 startAfter is exclusive and compares keys in byte order. To skip a whole
+// folder "A/B/", start after "A/B0": "/" (0x2F) sorts just below "0" (0x30), so
+// every key under "A/B/" is passed while "A/B0…", "A/BC…" etc. are kept.
+function startAfterFor(token) {
+  return token.endsWith("/") ? token.slice(0, -1) + "0" : token;
+}
+
+async function listProjects(env, request, { listAll = false, onlyPrefix = null, listParam = null, after = null } = {}) {
   try {
     const projects = [];
     const root = await env.GALLERY_BUCKET.list({ prefix: "", delimiter: "/" });
@@ -547,7 +552,7 @@ async function listProjects(env, request, { listAll = false, onlyPrefix = null, 
     let level1 = (root.delimitedPrefixes || []).filter((p) => {
       const rootName = p.replace(/\/$/, "");
       return ALLOWED_ROOTS.includes(rootName);
-    });    
+    });
 
     if (!listAll) {
       if (onlyPrefix) {
@@ -559,28 +564,73 @@ async function listProjects(env, request, { listAll = false, onlyPrefix = null, 
       }
     }
 
-    for (const prefix1 of level1) {
-      const level1List = await env.GALLERY_BUCKET.list({
-        prefix: prefix1,
-        delimiter: "/",
-      });
+    let resume = null;
+    if (after !== null) {
+      resume = parseListAfter(after, level1);
+      if (!resume) return json({ error: "Invalid after" }, 400, request);
+    }
 
-      const level2 = level1List.delimitedPrefixes || [];
+    // Per-request budget: at most MAX_LIST_PROJECT_FOLDERS folders (one bounded
+    // preview list each) and PROJECT_LIST_CALLS folder-listing calls. Anything
+    // left is returned as `next`; the caller passes it back as ?after=.
+    let next = null;
+    let folders = 0;
+    let calls = 0;
 
-      if (level2.length) {
-        for (const prefix2 of level2) {
+    roots: for (const prefix1 of level1) {
+      if (resume && prefix1 < resume.root) continue;
+      const resuming = !!resume && prefix1 === resume.root && !resume.fresh;
+      if (folders >= MAX_LIST_PROJECT_FOLDERS) { next = prefix1; break; }
+
+      let cursor;
+      let token = resuming ? after : null; // last position fully handled
+      let sawFolder = false;
+      let finished = false;
+
+      for (;;) {
+        if (calls >= PROJECT_LIST_CALLS) {
+          next = token || prefix1;
+          break roots;
+        }
+        calls++;
+        const page = await env.GALLERY_BUCKET.list(
+          cursor ? { prefix: prefix1, delimiter: "/", cursor }
+            : { prefix: prefix1, delimiter: "/", ...(token ? { startAfter: startAfterFor(token) } : {}) }
+        );
+
+        for (const prefix2 of page.delimitedPrefixes || []) {
+          sawFolder = true;
+          if (folders >= MAX_LIST_PROJECT_FOLDERS) {
+            next = token || prefix1;
+            break roots;
+          }
           const project = await buildProjectFromPrefix(env, prefix2);
+          folders++;
+          token = prefix2;
           if (project) projects.push(project);
         }
-      } else {
+        // The whole page is handled: move the position past loose files too.
+        const lastKey = page.objects?.length ? page.objects[page.objects.length - 1].key : null;
+        if (lastKey && (!token || lastKey > startAfterFor(token))) token = lastKey;
+
+        if (!page.truncated) { finished = true; break; }
+        cursor = page.cursor;
+      }
+
+      // A root without subfolders is itself one gallery (only decidable when
+      // the root was listed from its start in this request).
+      if (finished && !resuming && !sawFolder) {
         const project = await buildProjectFromPrefix(env, prefix1);
+        folders++;
         if (project) projects.push(project);
       }
     }
 
+    if (next) console.warn("[listProjects] page budget reached; more via next", next.split("/")[0]);
+
     // Facebook-imported projects join the public category lists (not the
-    // admin ?all=1 view, which manages R2 folders only).
-    if (!listAll && fbEnabled(env)) {
+    // admin ?all=1 view, which manages R2 folders only), on the last page.
+    if (!next && !listAll && fbEnabled(env)) {
       const category = listParam || "projects";
       projects.push(...(await listFacebookProjects(env, category, galleryUrls(env))));
     }
@@ -590,7 +640,10 @@ async function listProjects(env, request, { listAll = false, onlyPrefix = null, 
       ? "projects"
       : listParam;
 
-    return json({ [payloadKey]: projects }, 200, request);
+    const payload = { [payloadKey]: projects };
+    // More folders remain: `next` is the ?after= value for the following page.
+    if (next) Object.assign(payload, { truncated: true, next });
+    return json(payload, 200, request);
   } catch (err) {
     console.error("listProjects error:", err);
     return json({ projects: [], error: "Failed to list projects" }, 500, request);
@@ -611,7 +664,7 @@ async function listHighlights(env, request) {
     const items = [];
 
     for (const obj of list.objects) {
-      if (!IMAGE_EXT.test(obj.key)) continue;
+      if (!isLiveObject(obj) || !IMAGE_EXT.test(obj.key)) continue;
       if (obj.key.split("/").filter(Boolean).length !== 2) continue;
 
       const full = publicUrl(obj.key, env);
@@ -630,6 +683,10 @@ async function listHighlights(env, request) {
     // Facebook photos tagged #highlight (or chosen on /admin/manage), newest first.
     if (fbEnabled(env)) items.push(...(await listFacebookHighlights(env, galleryUrls(env))));
 
+    if (list.truncated) {
+      console.error("[listHighlights] Highlights/ exceeds one list page; photos omitted");
+      return json({ items, truncated: true }, 200, request);
+    }
     return json({ items }, 200, request);
   } catch (err) {
     console.error("[listHighlights] error:", err);
@@ -638,17 +695,24 @@ async function listHighlights(env, request) {
 }
 
 async function buildProjectFromPrefix(env, prefix) {
-  const list = await env.GALLERY_BUCKET.list({ prefix });
+  // Only three previews are needed; don't read the whole folder.
+  let list = await env.GALLERY_BUCKET.list({ prefix, limit: PROJECT_PREVIEW_SCAN });
 
   const previews = [];
+  const collect = (objects) => {
+    for (const obj of objects) {
+      if (!isLiveObject(obj) || !IMAGE_EXT.test(obj.key)) continue;
+      previews.push(publicUrl(obj.key, env));
+      if (previews.length >= 3) break;
+    }
+  };
+  collect(list.objects);
 
-  for (const obj of list.objects) {
-    if (!IMAGE_EXT.test(obj.key)) continue;
-
-    const url = publicUrl(obj.key, env);
-    previews.push(url);
-
-    if (previews.length >= 3) break;
+  // Removed photos stay listed as tombstones; if the first page held no live
+  // image, look once more (one bounded page) before treating the folder as empty.
+  if (!previews.length && list.truncated && list.objects.length) {
+    list = await env.GALLERY_BUCKET.list({ prefix, limit: PROJECT_PREVIEW_RESCAN, startAfter: list.objects[list.objects.length - 1].key });
+    collect(list.objects);
   }
 
   if (!previews.length) return null;
@@ -786,12 +850,12 @@ async function getProject(projectKey, env, request) {
       return json({ project: null, items: [] }, 404, request);
     }
 
-    const list = await env.GALLERY_BUCKET.list({ prefix });
+    const list = await env.GALLERY_BUCKET.list({ prefix, limit: MAX_PROJECT_ITEMS });
 
     const items = [];
 
     for (const obj of list.objects) {
-      if (!IMAGE_EXT.test(obj.key)) continue;
+      if (!isLiveObject(obj) || !IMAGE_EXT.test(obj.key)) continue;
 
       const full = publicUrl(obj.key, env);
       const thumb = buildThumbUrl(full, env);
@@ -808,6 +872,11 @@ async function getProject(projectKey, env, request) {
     const linked = fbEnabled(env) ? await getLinkedFacebookGallery(env, prefix, galleryUrls(env)) : null;
     if (linked) items.push(...linked.items);
 
+    // A folder whose objects are all tombstones was deleted or renamed away.
+    if (!items.length && list.objects.length && !list.objects.some(isLiveObject)) {
+      return json({ project: null, items: [] }, 404, request);
+    }
+
     items.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));
 
     // Drop just the top-level folder (Projects/Furniture/New Construction/Remodels/etc.)
@@ -823,6 +892,12 @@ async function getProject(projectKey, env, request) {
       description: linked?.description || "",
     };
 
+    // Folder capacity (gallery-mutations.js) keeps admin folders inside one
+    // page; a truncated page means writes outside the Worker. Never silent.
+    if (list.truncated) {
+      console.error("[getProject] folder exceeds one list page; photos omitted", prefix);
+      return json({ project, items, truncated: true }, 200, request);
+    }
     return json({ project, items }, 200, request);
   } catch (err) {
     console.error("getProject error:", err, "projectKey=", projectKey);
@@ -856,14 +931,18 @@ function buildThumbUrl(full, env) {
 
 // ---------- ADMIN IMPLEMENTATIONS --------------------------------------
 
+// Create-only refusals from storeObject (gallery-mutations.js).
+const UPLOAD_REFUSALS = new Set(["exists", "retired", "folder-full"]);
+
 // POST /api/gallery-api/upload  (multipart/form-data)
 async function handleUpload(request, env) {
   const authResp = await requireAdmin(request, env);
   if (authResp) return authResp;
 
-  const bucket = env.GALLERY_BUCKET;
-  if (!bucket) {
-    console.error("[upload] Missing GALLERY_BUCKET binding");
+  // Every admin gallery write goes through the lock; without it, refuse.
+  const lock = galleryLock(env);
+  if (!lock) {
+    console.error("[upload] Missing GALLERY_LOCK binding");
     return json({ error: "Something went wrong. Please try again later." }, 500, request);
   }
 
@@ -904,9 +983,23 @@ async function handleUpload(request, env) {
 
   const urls = [];
   for (const { key, file, contentType } of accepted) {
-    // The File is handed to R2 as-is (no extra in-memory copy); the type is
-    // the one we sniffed, never the client's.
-    await bucket.put(key, file, { httpMetadata: { contentType } });
+    // Streamed to the lock (no extra in-memory copy); the type is the one we
+    // sniffed, never the client's.
+    let outcome;
+    try {
+      outcome = await lock.upload(key, file.stream(), file.size, contentType);
+    } catch (err) {
+      console.error("[upload] store failed", key, err?.message || err);
+      rejected.push({ name: key, reason: "store-failed" });
+      continue;
+    }
+    if (outcome !== "stored") {
+      // Uploads only create new names (gallery-mutations.js): an existing or
+      // retired name, or a full folder, is refused and nothing is overwritten.
+      console.warn("[upload] create-only write refused", key, outcome);
+      rejected.push({ name: key, reason: UPLOAD_REFUSALS.has(outcome) ? outcome : "exists" });
+      continue;
+    }
     urls.push(publicUrl(key, env));
   }
 
@@ -917,6 +1010,12 @@ async function handleUpload(request, env) {
     rejected,
     limits: { maxFileBytes: MAX_GALLERY_UPLOAD_FILE_BYTES, maxRequestBytes: MAX_GALLERY_UPLOAD_REQUEST_BYTES },
   };
+  if (!urls.length && rejected.some((r) => r.reason === "store-failed")) {
+    return json({ ...body, error: "Upload failed. Please try again." }, 500, request);
+  }
+  if (!urls.length && rejected.some((r) => UPLOAD_REFUSALS.has(r.reason))) {
+    return json({ ...body, error: "A photo with that name already exists, was deleted, or the folder is full. Nothing was overwritten." }, 409, request);
+  }
   if (!urls.length && rejected.length) {
     return json({ ...body, error: "No valid images were uploaded." }, 400, request);
   }
@@ -942,11 +1041,17 @@ async function listImages(env, request, url) {
     return json({ objects: [], error: "Something went wrong. Please try again later." }, 500, request);
   }
 
+  // Opaque R2 cursor from a previous page; reject anything that isn't one.
+  const rawCursor = url.searchParams.get("cursor");
+  if (rawCursor !== null && !R2_CURSOR_RE.test(rawCursor)) {
+    return json({ objects: [], error: "Invalid cursor" }, 400, request);
+  }
+
   try {
-    const list = await bucket.list({ prefix });
+    const list = await bucket.list({ prefix, limit: LIST_IMAGES_PAGE, cursor: rawCursor || undefined });
 
     const objects = (list.objects || [])
-      .filter((obj) => IMAGE_EXT.test(obj.key))
+      .filter((obj) => isLiveObject(obj) && IMAGE_EXT.test(obj.key))
       .map((obj) => ({
         key: obj.key,
         name: obj.key.split("/").pop() || "",
@@ -956,7 +1061,9 @@ async function listImages(env, request, url) {
           : null,
       }));
 
-    return json({ objects }, 200, request);
+    const body = { objects };
+    if (list.truncated && list.cursor) body.cursor = list.cursor;
+    return json(body, 200, request);
   } catch (err) {
     console.error("[list-images] error for prefix", prefix, err);
     return json(
@@ -972,9 +1079,9 @@ async function deleteFile(env, request) {
   const authResp = await requireAdmin(request, env);
   if (authResp) return authResp;
 
-  const bucket = env.GALLERY_BUCKET;
-  if (!bucket) {
-    console.error("[delete] Missing GALLERY_BUCKET binding");
+  const lock = galleryLock(env);
+  if (!lock) {
+    console.error("[delete] Missing GALLERY_LOCK binding");
     return json({ error: "Something went wrong. Please try again later." }, 500, request);
   }
 
@@ -987,7 +1094,10 @@ async function deleteFile(env, request) {
   }
 
   try {
-    await bucket.delete(key);
+    const outcome = await lock.remove(key);
+    if (outcome === "changed") {
+      return json({ ok: false, error: "The file changed before it could be deleted; reload and try again" }, 409, request);
+    }
     return json({ ok: true }, 200, request);
   } catch (err) {
     console.error("[delete] Failed:", err);
@@ -1000,41 +1110,68 @@ async function deleteProject(env, request) {
   const authResp = await requireAdmin(request, env);
   if (authResp) return authResp;
 
-  const bucket = env.GALLERY_BUCKET;
-  if (!bucket) {
-    console.error("[delete-project] Missing GALLERY_BUCKET binding");
+  const lock = galleryLock(env);
+  if (!lock) {
+    console.error("[delete-project] Missing GALLERY_LOCK binding");
     return json({ error: "Something went wrong. Please try again later." }, 500, request);
   }
 
   const body = await request.json().catch(() => ({}));
   const rawPrefix = typeof body.prefix === "string" ? body.prefix : null;
   let prefix = sanitizePrefix(rawPrefix);
+  // The current admin page sends batched: true and repeats while done === false.
+  const batched = body.batched === true;
 
   if (!prefix) {return json({ error: "Invalid prefix" }, 400, request); }
 
   if (!prefix.endsWith("/")) prefix += "/";
 
-  try {
-    let cursor = undefined;
-    const keys = [];
-
-    do {
-      const res = await bucket.list({ prefix, cursor });
-      for (const obj of res.objects || []) {
-        keys.push(obj.key);
-      }
-      cursor = res.truncated ? res.cursor : undefined;
-    } while (cursor);
-
-    if (keys.length > 0) {
-      await bucket.delete(keys);
+  // Resume point (the previous batch's `next`). Removed objects stay listed as
+  // tombstones, so batches advance by position. Repeating a batch is safe: a
+  // tombstone is skipped and an object that changed since the listing is kept.
+  let startAfter;
+  if (body.startAfter !== undefined) {
+    startAfter = body.startAfter;
+    if (typeof startAfter !== "string" || startAfter.length > 1024 || !startAfter.startsWith(prefix) ||
+        /[\u0000-\u001f\u007f]/.test(startAfter)) {
+      return json({ error: "Invalid startAfter" }, 400, request);
     }
-
-    return json({ ok: true, deleted: keys.length }, 200, request);
-  } catch (err) {
-    console.error("[delete-project] Failed:", err);
-    return json({ error: "Delete failed" }, 500, request);
   }
+
+  // One bounded batch per request (batched client). An older admin page sends
+  // one request without a cursor, so for it the Worker walks the batches
+  // itself, up to DELETE_PROJECT_LEGACY_ROUNDS.
+  const rounds = batched ? 1 : DELETE_PROJECT_LEGACY_ROUNDS;
+  let deleted = 0;
+  let changed = 0;
+  const changedKeys = [];
+  let cursor = startAfter;
+  let truncated = false;
+  try {
+    for (let i = 0; i < rounds; i++) {
+      const batch = await lock.deleteBatch(prefix, cursor);
+      deleted += batch.deleted;
+      changed += batch.changed;
+      changedKeys.push(...(batch.changedKeys || []));
+      truncated = batch.truncated;
+      cursor = batch.next;
+      if (!truncated) break;
+    }
+  } catch (err) {
+    // Report what this request has not finished; repeating it is safe.
+    console.error("[delete-project] failed:", err?.message || err);
+    return json({ ok: false, deleted, done: false, error: "Delete failed" }, 500, request);
+  }
+
+  const result = { ok: changed === 0, deleted, changed, done: !truncated };
+  if (changed) result.changedKeys = changedKeys.slice(0, 20);
+  if (truncated) result.next = cursor;
+  // An older admin page treats 2xx as finished: tell it the truth with a
+  // non-2xx status when files remain or some changed meanwhile.
+  if (!batched && (truncated || changed)) {
+    return json({ ...result, ok: false, error: truncated ? "Folder has more files; repeat the delete" : "Some files changed and were kept" }, 409, request);
+  }
+  return json(result, 200, request);
 }
 
 // POST /api/gallery-api/rename  { "oldKey": "...", "newKey": "..." }
@@ -1042,9 +1179,9 @@ async function renameObject(env, request) {
   const authResp = await requireAdmin(request, env);
   if (authResp) return authResp;
 
-  const bucket = env.GALLERY_BUCKET;
-  if (!bucket) {
-    console.error("[rename] Missing GALLERY_BUCKET binding");
+  const lock = galleryLock(env);
+  if (!lock) {
+    console.error("[rename] Missing GALLERY_LOCK binding");
     return json({ error: "Something went wrong. Please try again later." }, 500, request);
   }
 
@@ -1055,20 +1192,27 @@ async function renameObject(env, request) {
   if (!oldKey || !newKey) {
     return json({ error: "Invalid key" }, 400, request);
   }
+  // Renaming onto itself used to copy and then delete the only copy.
+  if (oldKey === newKey) {
+    return json({ error: "New name is the same as the old name" }, 400, request);
+  }
 
   try {
-    const obj = await bucket.get(oldKey);
-    if (!obj || !obj.body) {
-      return json({ error: "Source not found" }, 404, request);
+    const outcome = await lock.move(oldKey, newKey);
+    if (outcome === "missing") return json({ error: "Source not found" }, 404, request);
+    if (outcome === "collision") {
+      return json({ ok: false, error: "A file with that name already exists" }, 409, request);
     }
-
-    await bucket.put(newKey, obj.body, {
-      httpMetadata: obj.httpMetadata,
-    });
-    await bucket.delete(oldKey);
-
-    console.log("[rename] success", { oldKey, newKey });
-
+    if (outcome === "retired") {
+      return json({ ok: false, error: "That name belonged to a deleted or renamed photo and can't be reused yet; choose another name" }, 409, request);
+    }
+    if (outcome === "folder-full") {
+      return json({ ok: false, error: "The destination folder is full" }, 409, request);
+    }
+    if (outcome === "changed") {
+      return json({ ok: false, error: "The file changed during the rename; try again" }, 409, request);
+    }
+    console.log("[rename] success", { oldKey, newKey, outcome });
     return json({ ok: true }, 200, request);
   } catch (err) {
     console.error("[rename] Failed:", err);
@@ -1081,9 +1225,9 @@ async function handleRenamePrefix(request, env) {
   const authResp = await requireAdmin(request, env);
   if (authResp) return authResp;
 
-  const bucket = env.GALLERY_BUCKET;
-  if (!bucket) {
-    console.error("[rename-prefix] Missing GALLERY_BUCKET binding");
+  const lock = galleryLock(env);
+  if (!lock) {
+    console.error("[rename-prefix] Missing GALLERY_LOCK binding");
     return json({ error: "Something went wrong. Please try again later." }, 500, request);
   }
 
@@ -1091,6 +1235,7 @@ async function handleRenamePrefix(request, env) {
   if (!body || !body.oldPrefix || !body.newPrefix) {
     return json({ error: "oldPrefix and newPrefix required" }, 400, request);
   }
+  const batched = body.batched === true;
 
   // Sanitize and normalise both prefixes
   const oldRaw = String(body.oldPrefix || "");
@@ -1111,52 +1256,59 @@ async function handleRenamePrefix(request, env) {
   if (!oldRoot || !newRoot || oldRoot !== newRoot) {
     return json({ error: "Root cannot be changed" }, 400, request);
   }
+  // A folder moved into (or onto) itself would keep relisting its own copies.
+  if (oldPrefix === newPrefix || newPrefix.startsWith(oldPrefix) || oldPrefix.startsWith(newPrefix)) {
+    return json({ error: "Folders cannot be nested in themselves" }, 400, request);
+  }
+
+  // Resume point from the previous batch: the last key that batch listed.
+  // Moved keys leave the old prefix; kept keys (non-images, collisions,
+  // failures) stay, so the next batch starts after them. It is only a list
+  // position (never read or written), so it just has to be a key-sized string
+  // inside the old prefix.
+  let startAfter;
+  if (body.startAfter !== undefined) {
+    startAfter = body.startAfter;
+    if (typeof startAfter !== "string" || startAfter.length > 1024 || !startAfter.startsWith(oldPrefix) ||
+        /[\u0000-\u001f\u007f]/.test(startAfter)) {
+      return json({ error: "Invalid startAfter" }, 400, request);
+    }
+  }
 
   console.log("[rename-prefix] renaming", oldPrefix, "→", newPrefix);
 
-  let movedCount = 0;
-  let cursor = undefined;
-
+  // Each move is a create-only copy plus a tombstone of the exact source
+  // version copied (gallery-mutations.js), so overlapping writes cannot lose
+  // a photo; the lock only orders them.
+  // Moved objects leave tombstones that stay listed, so an older admin page
+  // (one request, no cursor) could not progress by repeating; for it the
+  // Worker walks the batches itself, up to RENAME_PREFIX_LEGACY_ROUNDS.
+  const rounds = batched ? 1 : RENAME_PREFIX_LEGACY_ROUNDS;
+  let result;
   try {
-    do {
-      const res = await bucket.list({ prefix: oldPrefix, cursor });
-      const objects = res.objects || [];
-      
-      for (const obj of objects) {
-        const oldKey = obj.key;
-        if (!IMAGE_EXT.test(oldKey)) continue;
-        
-        const suffix = oldKey.slice(oldPrefix.length);
-        const newKey = newPrefix + suffix;
-
-        // Same pattern as renameObject: get → put → delete
-        const src = await bucket.get(oldKey);
-        if (!src || !src.body) {
-          console.warn("[rename-prefix] source missing for", oldKey);
-          continue;
-        }
-        const safeNewKey = sanitizeKey(newKey);
-        if (!safeNewKey) {
-          console.warn("[rename-prefix] rejected newKey", newKey);
-          continue;
-        }
-
-        await bucket.put(safeNewKey, src.body, {
-          httpMetadata: src.httpMetadata,
-        });
-        await bucket.delete(oldKey);
-
-        movedCount++;
-      }
-
-      cursor = res.truncated ? res.cursor : undefined;
-    } while (cursor);
-
-    return json({ ok: true, moved: movedCount }, 200, request);
+    let cursor = startAfter;
+    for (let i = 0; i < rounds; i++) {
+      const batch = await lock.renameBatch(oldPrefix, newPrefix, cursor);
+      result = result ? mergeRenameBatches(result, batch) : batch;
+      if (batch.done) break;
+      cursor = batch.next;
+    }
   } catch (err) {
-    console.error("[rename-prefix] error:", err);
-    return json({ error: "Rename prefix failed." }, 500, request);
+    console.error("[rename-prefix] failed:", err?.message || err);
+    return json({ ok: false, moved: result?.moved || 0, done: false, error: "Rename prefix failed." }, 500, request);
   }
+  const done = result.done;
+
+  if (result.folderFull) {
+    return json({ ...result, ok: false, error: "The destination folder is full" }, 409, request);
+  }
+
+  // An older admin page sends one request and treats 2xx as complete: only a
+  // finished, clean rename may answer 2xx there.
+  if (!batched && (!done || !result.ok)) {
+    return json({ ...result, ok: false, error: done ? "Some files were not moved" : "Folder has more files; repeat the rename" }, 409, request);
+  }
+  return json(result, 200, request);
 }
 
 // ---------- HELPERS ----------
@@ -1191,6 +1343,26 @@ function reviewsToPublic(rec, env) {
     adminReply: rec.adminReply || null,
     adminReplyAt: rec.adminReplyAt || null,
     featured: !!rec.featured,
+  };
+}
+
+// Explicit admin fields (no spread of the stored record; photoKey stays internal).
+function reviewToAdmin(rec, env) {
+  return {
+    id: rec.id,
+    createdAt: rec.createdAt,
+    status: rec.status,
+    featured: !!rec.featured,
+    rating: rec.rating,
+    text: rec.text,
+    clientNameFull: rec.clientNameFull ?? null,
+    clientNamePublic: rec.clientNamePublic,
+    projectType: rec.projectType,
+    location: rec.location || null,
+    allowMarketing: !!rec.allowMarketing,
+    photoUrl: reviewPhotoUrl(rec, env),
+    adminReply: rec.adminReply || null,
+    adminReplyAt: rec.adminReplyAt || null,
   };
 }
 
@@ -1546,7 +1718,7 @@ async function handleReviewsAdminList(request, env) {
     const statusFilter = url.searchParams.get("status");
     const projectType = url.searchParams.get("projectType");
 
-    const all = await listAllReviews(env);
+    const { reviews: all, truncated, readErrors } = await listReviewsBounded(env);
     let filtered = all;
     if (statusFilter) {
       filtered = filtered.filter((r) => r.status === statusFilter);
@@ -1560,7 +1732,11 @@ async function handleReviewsAdminList(request, env) {
     );
 
     return json(
-      { reviews: filtered.map((r) => ({ ...r, photoUrl: reviewPhotoUrl(r, env) })) },
+      {
+        reviews: filtered.map((r) => reviewToAdmin(r, env)),
+        ...(truncated ? { truncated: true } : {}),
+        ...(readErrors ? { readErrors } : {}),
+      },
       200,
       request
     );

@@ -54,6 +54,18 @@ bucket_name = "kilcon-gallery"
 binding = "PRIVATE_BUCKET"
 bucket_name = "kilcon-private"
 
+# Serializes every admin write to the gallery folders (upload, delete,
+# delete-project, rename, rename-prefix) so a rename can never delete a newer
+# upload (src/gallery-mutations.js). SQLite-backed class: available on Workers
+# Free. Once deployed, Worker versions without this class cannot be rolled back to.
+[[durable_objects.bindings]]
+name = "GALLERY_LOCK"
+class_name = "GalleryMutationLock"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["GalleryMutationLock"]
+
 [[d1_databases]]
 binding = "DB"
 database_name = "kilcon-db"
